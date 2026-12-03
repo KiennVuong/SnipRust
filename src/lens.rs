@@ -52,9 +52,6 @@ pub struct TranslateOutput {
 pub const TARGET_LANGS: &[(&str, &str)] = &[
     ("vi", "Tiếng Việt"),
     ("en", "Tiếng Anh"),
-    ("ja", "Tiếng Nhật"),
-    ("zh-CN", "Tiếng Trung"),
-    ("ko", "Tiếng Hàn"),
 ];
 
 /// List Windows built-in OCR languages currently installed on this PC.

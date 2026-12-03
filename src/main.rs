@@ -924,11 +924,11 @@ impl SnipApp {
                         }
                     }
 
-                    // Google Lens style OCR + Translate tool (Q)
+                    // Google Lens style English OCR + Translate tool (Q)
                     if icon_button(
                         ui,
                         self.tool == Tool::Lens,
-                        "Quét chữ & Dịch kiểu Google Lens (Q)",
+                        "Quét chữ tiếng Anh & Dịch (Q)",
                         |p, r, fg| {
                             draw_icon_lens(p, r, fg);
                         },
@@ -1486,19 +1486,12 @@ impl SnipApp {
                         );
                     });
 
-                let has_vi_ocr = self
-                    .lens
-                    .ocr_langs
-                    .iter()
-                    .any(|(tag, _)| tag.to_lowercase().starts_with("vi"));
-                if !has_vi_ocr {
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("Mẹo: Cài thêm gói Tiếng Việt trong Windows Settings → Language để OCR có dấu chính xác hơn.")
-                            .size(11.0)
-                            .color(Color32::from_rgb(107, 114, 128)),
-                    );
-                }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Mẹo: Tối ưu cho chữ Tiếng Anh. Với ảnh lớn, bấm \"Khoanh vùng\" để quét & dịch chính xác hơn.")
+                        .size(11.0)
+                        .color(Color32::from_rgb(107, 114, 128)),
+                );
             });
 
         if let Some((txt, lbl)) = copy_choice {
