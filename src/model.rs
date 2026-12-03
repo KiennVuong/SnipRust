@@ -14,6 +14,7 @@ pub enum Tool {
     Shape(ShapeKind),
     Text,
     Number,
+    Lens,
 }
 
 #[derive(Clone, Debug, PartialEq)]

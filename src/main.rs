@@ -2,6 +2,7 @@
 
 mod capture;
 mod hotkey;
+mod lens;
 mod model;
 mod render;
 
@@ -21,6 +22,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
 
 use crate::capture::ScreenCapture;
+use crate::lens::{OcrOutput, TARGET_LANGS, TranslateOutput};
 use crate::model::{
     Annotation, Document, PALETTE, ShapeKind, Tool, contrast_text_color, normalize_rect,
 };
@@ -152,6 +154,121 @@ enum DragAction {
     MoveSelected { idx: usize, last_pos: [f32; 2], snapshot_taken: bool },
 }
 
+struct LensState {
+    ocr: Option<OcrOutput>,
+    ocr_busy: bool,
+    ocr_rx: Option<Receiver<Result<OcrOutput, String>>>,
+    ocr_langs: Vec<(String, String)>,
+    selected_ocr_lang: String,
+    auto_scan_pending: bool,
+
+    /// Per-line, per-word selection state matching `ocr.lines[i].words[j]`
+    selected_words: Vec<Vec<bool>>,
+    drag_box: Option<([f32; 2], [f32; 2])>,
+    region_select_mode: bool,
+    scan_region: Option<[u32; 4]>,
+
+    translation: Option<TranslateOutput>,
+    translate_busy: bool,
+    translate_rx: Option<Receiver<Result<TranslateOutput, String>>>,
+    target_lang: String,
+    show_translate_overlay: bool,
+    show_side_panel: bool,
+
+    side_original_buf: String,
+    side_translated_buf: String,
+}
+
+impl LensState {
+    fn new() -> Self {
+        let ocr_langs = lens::available_ocr_languages();
+        Self {
+            ocr: None,
+            ocr_busy: false,
+            ocr_rx: None,
+            ocr_langs,
+            selected_ocr_lang: "auto".to_string(),
+            auto_scan_pending: false,
+            selected_words: Vec::new(),
+            drag_box: None,
+            region_select_mode: false,
+            scan_region: None,
+            translation: None,
+            translate_busy: false,
+            translate_rx: None,
+            target_lang: "vi".to_string(),
+            show_translate_overlay: false,
+            show_side_panel: false,
+            side_original_buf: String::new(),
+            side_translated_buf: String::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.ocr = None;
+        self.ocr_busy = false;
+        self.ocr_rx = None;
+        self.auto_scan_pending = false;
+        self.selected_words.clear();
+        self.drag_box = None;
+        self.region_select_mode = false;
+        self.scan_region = None;
+        self.translation = None;
+        self.translate_busy = false;
+        self.translate_rx = None;
+        self.show_translate_overlay = false;
+        self.side_original_buf.clear();
+        self.side_translated_buf.clear();
+    }
+
+    fn has_selection(&self) -> bool {
+        self.selected_words
+            .iter()
+            .any(|line| line.iter().any(|&selected| selected))
+    }
+
+    fn clear_selection(&mut self) {
+        for line in &mut self.selected_words {
+            line.fill(false);
+        }
+        self.drag_box = None;
+        self.sync_side_original();
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let ocr = self.ocr.as_ref()?;
+        let mut lines_out = Vec::new();
+        for (li, line) in ocr.lines.iter().enumerate() {
+            let Some(sel_line) = self.selected_words.get(li) else {
+                continue;
+            };
+            let picked: Vec<&str> = line
+                .words
+                .iter()
+                .enumerate()
+                .filter(|(wi, _)| sel_line.get(*wi).copied().unwrap_or(false))
+                .map(|(_, w)| w.text.as_str())
+                .collect();
+            if !picked.is_empty() {
+                lines_out.push(picked.join(" "));
+            }
+        }
+        if lines_out.is_empty() {
+            None
+        } else {
+            Some(lines_out.join("\n"))
+        }
+    }
+
+    fn sync_side_original(&mut self) {
+        if let Some(sel) = self.selected_text() {
+            self.side_original_buf = sel;
+        } else if let Some(ocr) = &self.ocr {
+            self.side_original_buf = ocr.full_text.clone();
+        }
+    }
+}
+
 struct SnipApp {
     mode: Mode,
     pending_capture: bool,
@@ -185,6 +302,7 @@ struct SnipApp {
     saved_editor_size: Vec2,
     saved_editor_pos: Option<Pos2>,
     status_msg: Option<(String, Instant, bool)>,
+    lens: LensState,
 }
 
 impl SnipApp {
@@ -218,6 +336,7 @@ impl SnipApp {
             saved_editor_size: vec2(1100.0, 720.0),
             saved_editor_pos: None,
             status_msg: None,
+            lens: LensState::new(),
         }
     }
 
@@ -236,6 +355,10 @@ impl SnipApp {
         self.drag = None;
         self.active_text = None;
         self.zoom = 1.0;
+        self.lens.reset();
+        if self.tool == Tool::Lens {
+            self.lens.auto_scan_pending = true;
+        }
     }
 
     fn do_capture_now(&mut self, ctx: &egui::Context, hwnd: Option<isize>) {
@@ -322,6 +445,151 @@ impl SnipApp {
         self.drag = None;
         self.active_text = None;
         self.zoom = 1.0;
+        self.lens.reset();
+    }
+
+    fn copy_text_to_clipboard(&mut self, text: &str, label: &str) {
+        if text.trim().is_empty() {
+            self.set_status("Chưa có chữ để copy.", true);
+            return;
+        }
+        match Clipboard::new().and_then(|mut cb| cb.set_text(text.to_string())) {
+            Ok(()) => self.set_status(format!("Đã copy {label} vào Clipboard!"), false),
+            Err(e) => self.set_status(format!("Lỗi copy chữ: {e}"), true),
+        }
+    }
+
+    fn start_ocr(&mut self, ctx: &egui::Context) {
+        let Some(base) = self.base_image.clone() else {
+            self.set_status("Chưa có ảnh để quét chữ.", true);
+            return;
+        };
+        let lang = if self.lens.selected_ocr_lang == "auto" {
+            None
+        } else {
+            Some(self.lens.selected_ocr_lang.clone())
+        };
+        let region = self.lens.scan_region;
+        let (tx, rx) = mpsc::channel();
+        self.lens.ocr_rx = Some(rx);
+        self.lens.ocr_busy = true;
+        self.lens.auto_scan_pending = false;
+        self.lens.translation = None;
+        self.lens.show_translate_overlay = false;
+        self.lens.side_translated_buf.clear();
+        let ctx_clone = ctx.clone();
+
+        std::thread::spawn(move || {
+            let res = lens::recognize_image(&base, lang.as_deref(), region);
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_translate(&mut self, ctx: &egui::Context, use_side_buffer: bool) {
+        let lines_to_translate: Vec<String> = if use_side_buffer {
+            self.lens
+                .side_original_buf
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        } else if let Some(ocr) = &self.lens.ocr {
+            ocr.lines.iter().map(|l| l.text.clone()).collect()
+        } else {
+            Vec::new()
+        };
+
+        if lines_to_translate.is_empty() {
+            self.set_status("Không có chữ nào để dịch.", true);
+            return;
+        }
+
+        let target = self.lens.target_lang.clone();
+        let (tx, rx) = mpsc::channel();
+        self.lens.translate_rx = Some(rx);
+        self.lens.translate_busy = true;
+        let ctx_clone = ctx.clone();
+
+        std::thread::spawn(move || {
+            let res = lens::translate_lines(&lines_to_translate, &target);
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn poll_lens_jobs(&mut self, ctx: &egui::Context) {
+        if self.lens.auto_scan_pending && self.base_image.is_some() && !self.lens.ocr_busy {
+            self.start_ocr(ctx);
+        }
+
+        let mut ocr_done = None;
+        if let Some(rx) = &self.lens.ocr_rx {
+            if let Ok(res) = rx.try_recv() {
+                ocr_done = Some(res);
+            }
+        }
+        if let Some(res) = ocr_done {
+            self.lens.ocr_rx = None;
+            self.lens.ocr_busy = false;
+            match res {
+                Ok(out) => {
+                    let line_count = out.lines.len();
+                    self.lens.selected_words = out
+                        .lines
+                        .iter()
+                        .map(|l| vec![false; l.words.len()])
+                        .collect();
+                    self.lens.side_original_buf = out.full_text.clone();
+                    self.lens.ocr = Some(out);
+                    if line_count == 0 {
+                        self.set_status("Không tìm thấy chữ nào trong ảnh này.", true);
+                    } else {
+                        self.lens.show_side_panel = true;
+                        self.set_status(
+                            format!("Đã quét {line_count} dòng chữ — kéo chọn để copy hoặc bấm Dịch"),
+                            false,
+                        );
+                    }
+                }
+                Err(e) => self.set_status(e, true),
+            }
+        }
+
+        let mut tr_done = None;
+        if let Some(rx) = &self.lens.translate_rx {
+            if let Ok(res) = rx.try_recv() {
+                tr_done = Some(res);
+            }
+        }
+        if let Some(res) = tr_done {
+            self.lens.translate_rx = None;
+            self.lens.translate_busy = false;
+            match res {
+                Ok(out) => {
+                    let detected = out
+                        .detected_lang
+                        .as_deref()
+                        .unwrap_or("auto")
+                        .to_uppercase();
+                    let target = out.target_lang.to_uppercase();
+                    self.lens.side_translated_buf = out.full_translated.clone();
+                    let matches_ocr_lines = self
+                        .lens
+                        .ocr
+                        .as_ref()
+                        .map(|o| o.lines.len() == out.line_translations.len())
+                        .unwrap_or(false);
+                    self.lens.translation = Some(out);
+                    self.lens.show_side_panel = true;
+                    if matches_ocr_lines {
+                        self.lens.show_translate_overlay = true;
+                    }
+                    self.set_status(format!("Đã dịch ({detected} → {target})!"), false);
+                }
+                Err(e) => self.set_status(e, true),
+            }
+        }
     }
 
     fn discard_and_hide(&mut self) {
@@ -414,6 +682,9 @@ impl SnipApp {
         }
         self.tool = tool;
         self.show_subbar = true;
+        if tool == Tool::Lens && self.base_image.is_some() && self.lens.ocr.is_none() && !self.lens.ocr_busy {
+            self.lens.auto_scan_pending = true;
+        }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -455,10 +726,11 @@ impl SnipApp {
                 plain && i.key_pressed(Key::A),
                 plain && i.key_pressed(Key::T),
                 plain && i.key_pressed(Key::N),
+                plain && i.key_pressed(Key::Q),
             )
         });
 
-        let (cmd_n, cmd_c, cmd_v, cmd_s, cmd_z, cmd_y, del, esc, kv, kp, kh, kr, ko, kl, ka, kt, kn) = keys;
+        let (cmd_n, cmd_c, cmd_v, cmd_s, cmd_z, cmd_y, del, esc, kv, kp, kh, kr, ko, kl, ka, kt, kn, kq) = keys;
 
         if cmd_n {
             self.pending_capture = true;
@@ -468,6 +740,18 @@ impl SnipApp {
             self.save_png();
         }
         if cmd_c {
+            if self.tool == Tool::Lens && self.lens.ocr.is_some() {
+                if let Some(sel) = self.lens.selected_text() {
+                    self.copy_text_to_clipboard(&sel, "chữ đang chọn");
+                } else if self.lens.show_translate_overlay && !self.lens.side_translated_buf.is_empty() {
+                    let tr = self.lens.side_translated_buf.clone();
+                    self.copy_text_to_clipboard(&tr, "bản dịch");
+                } else if let Some(ocr) = &self.lens.ocr {
+                    let full = ocr.full_text.clone();
+                    self.copy_text_to_clipboard(&full, "toàn bộ chữ");
+                }
+                return;
+            }
             self.copy_to_clipboard_and_hide();
             return;
         }
@@ -491,6 +775,8 @@ impl SnipApp {
         if esc {
             if self.active_text.is_some() {
                 self.active_text = None;
+            } else if self.tool == Tool::Lens && self.lens.has_selection() {
+                self.lens.clear_selection();
             } else {
                 self.discard_and_hide();
                 return;
@@ -515,6 +801,8 @@ impl SnipApp {
             self.select_tool(Tool::Text);
         } else if kn {
             self.select_tool(Tool::Number);
+        } else if kq {
+            self.select_tool(Tool::Lens);
         }
     }
 
@@ -633,6 +921,28 @@ impl SnipApp {
                             self.show_subbar = !self.show_subbar;
                         } else {
                             self.select_tool(Tool::Number);
+                        }
+                    }
+
+                    // Google Lens style OCR + Translate tool (Q)
+                    if icon_button(
+                        ui,
+                        self.tool == Tool::Lens,
+                        "Quét chữ & Dịch kiểu Google Lens (Q)",
+                        |p, r, fg| {
+                            draw_icon_lens(p, r, fg);
+                        },
+                    )
+                    .clicked()
+                    {
+                        if self.tool == Tool::Lens {
+                            if self.lens.ocr.is_none() && !self.lens.ocr_busy {
+                                self.start_ocr(ctx);
+                            } else {
+                                self.show_subbar = !self.show_subbar;
+                            }
+                        } else {
+                            self.select_tool(Tool::Lens);
                         }
                     }
 
@@ -851,10 +1161,352 @@ impl SnipApp {
                                         }
                                     }
                                 }
+                                Tool::Lens => {
+                                    let mut do_rescan = false;
+                                    let mut do_translate = false;
+                                    let mut copy_choice: Option<(String, &'static str)> = None;
+
+                                    if self.lens.ocr_busy {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new("Đang quét chữ...")
+                                                .small()
+                                                .color(Color32::from_rgb(0, 103, 192)),
+                                        );
+                                    } else {
+                                        if self.lens.ocr_langs.len() > 1 {
+                                            let prev_lang = self.lens.selected_ocr_lang.clone();
+                                            egui::ComboBox::from_id_salt("lens_ocr_lang")
+                                                .selected_text(if self.lens.selected_ocr_lang == "auto" {
+                                                    "OCR: Tự động"
+                                                } else {
+                                                    self.lens.selected_ocr_lang.as_str()
+                                                })
+                                                .width(102.0)
+                                                .show_ui(ui, |ui| {
+                                                    ui.selectable_value(
+                                                        &mut self.lens.selected_ocr_lang,
+                                                        "auto".to_string(),
+                                                        "Tự động",
+                                                    );
+                                                    for (tag, name) in &self.lens.ocr_langs {
+                                                        ui.selectable_value(
+                                                            &mut self.lens.selected_ocr_lang,
+                                                            tag.clone(),
+                                                            format!("{tag} — {name}"),
+                                                        );
+                                                    }
+                                                });
+                                            if self.lens.selected_ocr_lang != prev_lang {
+                                                do_rescan = true;
+                                            }
+                                        }
+
+                                        let region_btn = egui::Button::new(
+                                            RichText::new("Khoanh vùng")
+                                                .small()
+                                                .color(if self.lens.region_select_mode {
+                                                    Color32::WHITE
+                                                } else {
+                                                    Color32::from_rgb(31, 41, 55)
+                                                }),
+                                        )
+                                        .fill(if self.lens.region_select_mode {
+                                            Color32::from_rgb(0, 103, 192)
+                                        } else {
+                                            Color32::from_rgb(243, 244, 246)
+                                        })
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(vec2(78.0, 22.0));
+                                        if ui
+                                            .add(region_btn)
+                                            .on_hover_text("Kéo khung trên ảnh để quét & dịch riêng 1 vùng (chính xác hơn trên ảnh lớn)")
+                                            .clicked()
+                                        {
+                                            self.lens.region_select_mode = !self.lens.region_select_mode;
+                                            if self.lens.region_select_mode {
+                                                self.set_status("Kéo chuột trên ảnh để khoanh vùng cần quét chữ...", false);
+                                            }
+                                        }
+
+                                        if self.lens.scan_region.is_some()
+                                            && ui.small_button("Toàn ảnh").clicked()
+                                        {
+                                            self.lens.scan_region = None;
+                                            self.lens.region_select_mode = false;
+                                            do_rescan = true;
+                                        } else if ui.small_button("Quét lại").clicked() {
+                                            do_rescan = true;
+                                        }
+
+                                        let has_ocr = self
+                                            .lens
+                                            .ocr
+                                            .as_ref()
+                                            .map(|o| !o.lines.is_empty())
+                                            .unwrap_or(false);
+
+                                        if has_ocr {
+                                            let has_sel = self.lens.has_selection();
+                                            let copy_label = if has_sel {
+                                                "Copy vùng chọn"
+                                            } else {
+                                                "Copy tất cả"
+                                            };
+                                            if ui.small_button(copy_label).clicked() {
+                                                if let Some(sel) = self.lens.selected_text() {
+                                                    copy_choice = Some((sel, "chữ đang chọn"));
+                                                } else if let Some(ocr) = &self.lens.ocr {
+                                                    copy_choice = Some((ocr.full_text.clone(), "toàn bộ chữ"));
+                                                }
+                                            }
+                                            if has_sel && ui.small_button("Bỏ chọn").clicked() {
+                                                self.lens.clear_selection();
+                                            }
+
+                                            toolbar_divider(ui);
+
+                                            let target_display = TARGET_LANGS
+                                                .iter()
+                                                .find(|(code, _)| *code == self.lens.target_lang)
+                                                .map(|(_, name)| *name)
+                                                .unwrap_or("Tiếng Việt");
+                                            egui::ComboBox::from_id_salt("lens_target_lang")
+                                                .selected_text(format!("→ {target_display}"))
+                                                .width(104.0)
+                                                .show_ui(ui, |ui| {
+                                                    for &(code, name) in TARGET_LANGS {
+                                                        ui.selectable_value(
+                                                            &mut self.lens.target_lang,
+                                                            code.to_string(),
+                                                            name,
+                                                        );
+                                                    }
+                                                });
+
+                                            if self.lens.translate_busy {
+                                                ui.spinner();
+                                                ui.label(
+                                                    RichText::new("Đang dịch...")
+                                                        .small()
+                                                        .color(Color32::from_rgb(0, 103, 192)),
+                                                );
+                                            } else {
+                                                let tr_btn = egui::Button::new(
+                                                    RichText::new("Dịch ảnh")
+                                                        .small()
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(Color32::from_rgb(0, 103, 192))
+                                                .corner_radius(CornerRadius::same(5))
+                                                .min_size(vec2(70.0, 22.0));
+                                                if ui
+                                                    .add(tr_btn)
+                                                    .on_hover_text("Dịch toàn bộ chữ và hiển thị đè lên ảnh kiểu Google Lens")
+                                                    .clicked()
+                                                {
+                                                    do_translate = true;
+                                                }
+                                            }
+
+                                            if self.lens.translation.is_some() {
+                                                ui.checkbox(
+                                                    &mut self.lens.show_translate_overlay,
+                                                    "Đè lên ảnh",
+                                                );
+                                            }
+
+                                            toolbar_divider(ui);
+                                            let panel_label = if self.lens.show_side_panel {
+                                                "Ẩn bảng"
+                                            } else {
+                                                "Bảng chữ"
+                                            };
+                                            if ui.small_button(panel_label).clicked() {
+                                                self.lens.show_side_panel = !self.lens.show_side_panel;
+                                            }
+                                        }
+                                    }
+
+                                    if let Some((txt, lbl)) = copy_choice {
+                                        self.copy_text_to_clipboard(&txt, lbl);
+                                    }
+                                    if do_rescan {
+                                        self.start_ocr(ctx);
+                                    }
+                                    if do_translate {
+                                        self.start_translate(ctx, false);
+                                    }
+                                }
                             }
                         });
                     });
             });
+    }
+
+    fn ui_lens_side_panel(&mut self, ctx: &egui::Context) {
+        if self.tool != Tool::Lens || !self.lens.show_side_panel || self.base_image.is_none() {
+            return;
+        }
+
+        let mut do_translate_side = false;
+        let mut copy_choice: Option<(String, &'static str)> = None;
+
+        egui::SidePanel::right("lens_side_panel")
+            .resizable(true)
+            .default_width(310.0)
+            .min_width(240.0)
+            .max_width(480.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(250, 251, 253))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(220, 224, 232)))
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Quét chữ & Dịch")
+                            .size(14.5)
+                            .strong()
+                            .color(Color32::from_rgb(17, 24, 39)),
+                    );
+                    if let Some(ocr) = &self.lens.ocr {
+                        ui.label(
+                            RichText::new(format!("({})", ocr.language_tag))
+                                .small()
+                                .color(Color32::from_rgb(100, 116, 139)),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Ẩn bảng").clicked() {
+                            self.lens.show_side_panel = false;
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    let heading = if self.lens.has_selection() {
+                        "Chữ đang chọn"
+                    } else {
+                        "Chữ nhận diện"
+                    };
+                    ui.label(RichText::new(heading).small().strong().color(Color32::from_rgb(55, 65, 81)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Copy gốc").clicked() {
+                            copy_choice = Some((self.lens.side_original_buf.clone(), "chữ gốc"));
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("lens_orig_scroll")
+                    .max_height(210.0)
+                    .show(ui, |ui| {
+                        ui.add_sized(
+                            vec2(ui.available_width(), 150.0),
+                            egui::TextEdit::multiline(&mut self.lens.side_original_buf)
+                                .hint_text("Kéo chọn chữ trên ảnh hoặc gõ để dịch...")
+                                .font(FontId::proportional(13.5)),
+                        );
+                    });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let target_display = TARGET_LANGS
+                        .iter()
+                        .find(|(c, _)| *c == self.lens.target_lang)
+                        .map(|(_, n)| *n)
+                        .unwrap_or("Tiếng Việt");
+                    let btn = egui::Button::new(
+                        RichText::new(if self.lens.translate_busy {
+                            "Đang dịch...".to_string()
+                        } else {
+                            format!("Dịch đoạn trên → {target_display}")
+                        })
+                        .size(12.5)
+                        .strong()
+                        .color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(0, 103, 192))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(vec2(ui.available_width(), 30.0));
+                    if ui
+                        .add_enabled(
+                            !self.lens.translate_busy && !self.lens.side_original_buf.trim().is_empty(),
+                            btn,
+                        )
+                        .clicked()
+                    {
+                        do_translate_side = true;
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    let tr_title = if let Some(tr) = &self.lens.translation {
+                        let src = tr.detected_lang.as_deref().unwrap_or("auto").to_uppercase();
+                        format!("Bản dịch ({src} → {})", tr.target_lang.to_uppercase())
+                    } else {
+                        "Bản dịch".to_string()
+                    };
+                    ui.label(RichText::new(tr_title).small().strong().color(Color32::from_rgb(55, 65, 81)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !self.lens.side_translated_buf.trim().is_empty(),
+                                egui::Button::new(RichText::new("Copy dịch").small()),
+                            )
+                            .clicked()
+                        {
+                            copy_choice = Some((self.lens.side_translated_buf.clone(), "bản dịch"));
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("lens_trans_scroll")
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        ui.add_sized(
+                            vec2(ui.available_width(), 170.0),
+                            egui::TextEdit::multiline(&mut self.lens.side_translated_buf)
+                                .hint_text("Bấm \"Dịch ảnh\" hoặc \"Dịch đoạn trên\" để xem bản dịch...")
+                                .font(FontId::proportional(13.5)),
+                        );
+                    });
+
+                let has_vi_ocr = self
+                    .lens
+                    .ocr_langs
+                    .iter()
+                    .any(|(tag, _)| tag.to_lowercase().starts_with("vi"));
+                if !has_vi_ocr {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Mẹo: Cài thêm gói Tiếng Việt trong Windows Settings → Language để OCR có dấu chính xác hơn.")
+                            .size(11.0)
+                            .color(Color32::from_rgb(107, 114, 128)),
+                    );
+                }
+            });
+
+        if let Some((txt, lbl)) = copy_choice {
+            self.copy_text_to_clipboard(&txt, lbl);
+        }
+        if do_translate_side {
+            self.start_translate(ctx, true);
+        }
     }
 
     fn ui_statusbar(&mut self, ctx: &egui::Context) {
@@ -1008,6 +1660,13 @@ impl SnipApp {
                             let icon = match self.tool {
                                 Tool::Select => CursorIcon::Default,
                                 Tool::Text => CursorIcon::Text,
+                                Tool::Lens => {
+                                    if self.lens.region_select_mode {
+                                        CursorIcon::Crosshair
+                                    } else {
+                                        CursorIcon::Text
+                                    }
+                                }
                                 _ => CursorIcon::Crosshair,
                             };
                             ctx.set_cursor_icon(icon);
@@ -1120,6 +1779,32 @@ impl SnipApp {
                                     paint_annotation(&painter, &preview, &to_screen, scale);
                                 }
                                 DragAction::MoveSelected { .. } => {}
+                            }
+                        }
+
+                        // Paint Google Lens OCR highlights & translated text overlay
+                        if self.tool == Tool::Lens {
+                            let hover_img = resp.hover_pos().map(&to_image);
+                            let hovered_orig = paint_lens_overlay(
+                                &painter,
+                                &self.lens,
+                                &to_screen,
+                                hover_img,
+                                scale,
+                            );
+                            if let Some(orig_tip) = hovered_orig {
+                                egui::show_tooltip_at_pointer(
+                                    ctx,
+                                    ui.layer_id(),
+                                    egui::Id::new("lens_orig_tooltip"),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("Gốc: {orig_tip}"))
+                                                .size(12.5)
+                                                .color(Color32::from_rgb(31, 41, 55)),
+                                        );
+                                    },
+                                );
                             }
                         }
 
@@ -1249,6 +1934,12 @@ impl SnipApp {
                         self.selected_idx = self.doc.hit_test_top(p, hit_tol);
                         return;
                     }
+                    Tool::Lens => {
+                        if !self.lens.region_select_mode {
+                            self.handle_lens_click(p);
+                        }
+                        return;
+                    }
                     _ => {}
                 }
             }
@@ -1306,6 +1997,12 @@ impl SnipApp {
                         }
                     }
                     Tool::Number | Tool::Text => {}
+                    Tool::Lens => {
+                        self.lens.drag_box = Some((p, p));
+                        if !self.lens.region_select_mode {
+                            self.update_lens_drag_selection(p, p);
+                        }
+                    }
                 }
             }
         }
@@ -1314,6 +2011,15 @@ impl SnipApp {
         if resp.dragged() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let p = to_image(pos);
+                if self.tool == Tool::Lens {
+                    if let Some((start, current)) = &mut self.lens.drag_box {
+                        *current = p;
+                        if !self.lens.region_select_mode {
+                            let s = *start;
+                            self.update_lens_drag_selection(s, p);
+                        }
+                    }
+                }
                 if let Some(drag) = &mut self.drag {
                     match drag {
                         DragAction::NewRect { current, .. }
@@ -1356,6 +2062,25 @@ impl SnipApp {
 
         // Drag end -> commit shape
         if resp.drag_stopped() {
+            if self.tool == Tool::Lens {
+                if let Some((a, b)) = self.lens.drag_box.take() {
+                    if self.lens.region_select_mode {
+                        let (min, max) = normalize_rect(a, b);
+                        if (max[0] - min[0]) >= 12.0 && (max[1] - min[1]) >= 12.0 {
+                            self.lens.scan_region = Some([
+                                min[0].floor().max(0.0) as u32,
+                                min[1].floor().max(0.0) as u32,
+                                max[0].ceil().max(1.0) as u32,
+                                max[1].ceil().max(1.0) as u32,
+                            ]);
+                            self.lens.region_select_mode = false;
+                            self.lens.auto_scan_pending = true;
+                        }
+                    } else {
+                        self.lens.sync_side_original();
+                    }
+                }
+            }
             if let Some(drag) = self.drag.take() {
                 match drag {
                     DragAction::NewRect { start, current } => {
@@ -1413,6 +2138,50 @@ impl SnipApp {
                         }
                     }
                     DragAction::MoveSelected { .. } => {}
+                }
+            }
+        }
+    }
+
+    fn handle_lens_click(&mut self, p: [f32; 2]) {
+        let Some(ocr) = &self.lens.ocr else {
+            return;
+        };
+        let mut hit_line = None;
+        for (li, line) in ocr.lines.iter().enumerate() {
+            let r = line.rect;
+            if p[0] >= r[0] - 4.0 && p[0] <= r[2] + 4.0 && p[1] >= r[1] - 4.0 && p[1] <= r[3] + 4.0 {
+                hit_line = Some(li);
+                break;
+            }
+        }
+
+        if let Some(li) = hit_line {
+            if let Some(sel_line) = self.lens.selected_words.get_mut(li) {
+                let all_selected = sel_line.iter().all(|&b| b);
+                sel_line.fill(!all_selected);
+            }
+            self.lens.sync_side_original();
+        } else {
+            self.lens.clear_selection();
+        }
+    }
+
+    fn update_lens_drag_selection(&mut self, start: [f32; 2], current: [f32; 2]) {
+        let Some(ocr) = &self.lens.ocr else {
+            return;
+        };
+        let (min, max) = normalize_rect(start, current);
+        for (li, line) in ocr.lines.iter().enumerate() {
+            let Some(sel_line) = self.lens.selected_words.get_mut(li) else {
+                continue;
+            };
+            for (wi, word) in line.words.iter().enumerate() {
+                let wr = word.rect;
+                let intersects =
+                    wr[2] >= min[0] && wr[0] <= max[0] && wr[3] >= min[1] && wr[1] <= max[1];
+                if let Some(slot) = sel_line.get_mut(wi) {
+                    *slot = intersects;
                 }
             }
         }
@@ -1575,6 +2344,8 @@ impl eframe::App for SnipApp {
             self.do_capture_now(ctx, self.hwnd);
         }
 
+        self.poll_lens_jobs(ctx);
+
         match self.mode {
             Mode::Overlay(_) => {
                 self.ui_overlay(ctx);
@@ -1583,6 +2354,7 @@ impl eframe::App for SnipApp {
                 self.handle_shortcuts(ctx);
                 self.ui_toolbar(ctx);
                 self.ui_statusbar(ctx);
+                self.ui_lens_side_panel(ctx);
                 self.ui_editor_canvas(ctx);
             }
         }
@@ -1796,6 +2568,168 @@ fn draw_icon_paste(p: &egui::Painter, r: Rect, fg: Color32) {
     p.rect_stroke(board, 2.0, s, StrokeKind::Middle);
     let clip = Rect::from_min_max(pos2(r.center().x - 3.5, r.min.y + 1.0), pos2(r.center().x + 3.5, r.min.y + 4.5));
     p.rect_filled(clip, 1.0, fg);
+}
+
+fn draw_icon_lens(p: &egui::Painter, r: Rect, fg: Color32) {
+    let s = Stroke::new(1.7_f32, fg);
+    let c = 5.0;
+    p.line_segment([pos2(r.min.x + 1.0, r.min.y + 1.0 + c), pos2(r.min.x + 1.0, r.min.y + 1.0)], s);
+    p.line_segment([pos2(r.min.x + 1.0, r.min.y + 1.0), pos2(r.min.x + 1.0 + c, r.min.y + 1.0)], s);
+    p.line_segment([pos2(r.max.x - 1.0 - c, r.min.y + 1.0), pos2(r.max.x - 1.0, r.min.y + 1.0)], s);
+    p.line_segment([pos2(r.max.x - 1.0, r.min.y + 1.0), pos2(r.max.x - 1.0, r.min.y + 1.0 + c)], s);
+    p.line_segment([pos2(r.min.x + 1.0, r.max.y - 1.0 - c), pos2(r.min.x + 1.0, r.max.y - 1.0)], s);
+    p.line_segment([pos2(r.min.x + 1.0, r.max.y - 1.0), pos2(r.min.x + 1.0 + c, r.max.y - 1.0)], s);
+    p.line_segment([pos2(r.max.x - 1.0 - c, r.max.y - 1.0), pos2(r.max.x - 1.0, r.max.y - 1.0)], s);
+    p.line_segment([pos2(r.max.x - 1.0, r.max.y - 1.0 - c), pos2(r.max.x - 1.0, r.max.y - 1.0)], s);
+    p.text(r.center(), Align2::CENTER_CENTER, "A", FontId::proportional(11.5), fg);
+}
+
+fn paint_lens_overlay(
+    painter: &egui::Painter,
+    lens: &LensState,
+    to_screen: &impl Fn([f32; 2]) -> Pos2,
+    hover_img: Option<[f32; 2]>,
+    scale: f32,
+) -> Option<String> {
+    let mut hovered_original: Option<String> = None;
+
+    // Show active Google Lens crop region frame if user scanned a sub-region
+    if let Some([rx0, ry0, rx1, ry1]) = lens.scan_region {
+        let rrect = Rect::from_min_max(
+            to_screen([rx0 as f32, ry0 as f32]),
+            to_screen([rx1 as f32, ry1 as f32]),
+        );
+        painter.rect_stroke(
+            rrect,
+            4.0,
+            Stroke::new(1.8_f32, Color32::from_rgb(66, 133, 244)),
+            StrokeKind::Outside,
+        );
+    }
+
+    // Show live region-selection box while dragging in Khoanh vùng mode
+    if lens.region_select_mode {
+        if let Some((a, b)) = lens.drag_box {
+            let (min, max) = normalize_rect(a, b);
+            let drect = Rect::from_min_max(to_screen(min), to_screen(max));
+            painter.rect_filled(drect, 4.0, Color32::from_rgba_unmultiplied(66, 133, 244, 35));
+            painter.rect_stroke(
+                drect,
+                4.0,
+                Stroke::new(2.0_f32, Color32::from_rgb(26, 115, 232)),
+                StrokeKind::Outside,
+            );
+        }
+        return None;
+    }
+
+    let ocr = lens.ocr.as_ref()?;
+
+    // Mode A: Google Lens live translation overlay directly over original text boxes
+    if lens.show_translate_overlay {
+        if let Some(tr) = &lens.translation {
+            for (line, translated) in ocr.lines.iter().zip(tr.line_translations.iter()) {
+                if translated.is_empty() {
+                    continue;
+                }
+                let r = line.rect;
+                let srect = Rect::from_min_max(to_screen([r[0], r[1]]), to_screen([r[2], r[3]]))
+                    .expand2(vec2(3.0, 1.5));
+
+                let is_hovered = hover_img
+                    .map(|hp| hp[0] >= r[0] && hp[0] <= r[2] && hp[1] >= r[1] && hp[1] <= r[3])
+                    .unwrap_or(false);
+                if is_hovered {
+                    hovered_original = Some(line.text.clone());
+                }
+
+                let bg = Color32::from_rgba_unmultiplied(
+                    line.bg_color[0],
+                    line.bg_color[1],
+                    line.bg_color[2],
+                    245,
+                );
+                painter.rect_filled(srect, 3.0, bg);
+                let border_stroke = if is_hovered {
+                    Stroke::new(1.5_f32, Color32::from_rgb(66, 133, 244))
+                } else {
+                    Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(128, 128, 128, 70))
+                };
+                painter.rect_stroke(srect, 3.0, border_stroke, StrokeKind::Outside);
+
+                // Auto-fit font size inside the line bounding box
+                let box_h = srect.height().max(10.0);
+                let box_w = (srect.width() - 4.0).max(20.0);
+                let mut font_size = (box_h * 0.78).clamp(9.0, 36.0 * scale.max(0.5));
+                let fg = c32(contrast_text_color(line.bg_color));
+
+                let mut galley =
+                    painter.layout_no_wrap(translated.clone(), FontId::proportional(font_size), fg);
+                if galley.size().x > box_w {
+                    let shrink = (box_w / galley.size().x).clamp(0.45, 1.0);
+                    font_size = (font_size * shrink).max(8.5);
+                    galley = painter.layout_no_wrap(
+                        translated.clone(),
+                        FontId::proportional(font_size),
+                        fg,
+                    );
+                }
+                let text_pos = pos2(
+                    srect.min.x + 2.0,
+                    srect.center().y - galley.size().y * 0.5,
+                );
+                painter.galley(text_pos, galley, fg);
+            }
+            return hovered_original;
+        }
+    }
+
+    // Mode B: Google Lens interactive word selection highlights
+    for (li, line) in ocr.lines.iter().enumerate() {
+        let sel_line = lens.selected_words.get(li);
+        for (wi, word) in line.words.iter().enumerate() {
+            let wr = word.rect;
+            let srect = Rect::from_min_max(to_screen([wr[0], wr[1]]), to_screen([wr[2], wr[3]]))
+                .expand(1.0);
+            let selected = sel_line.and_then(|v| v.get(wi)).copied().unwrap_or(false);
+            let hovered = hover_img
+                .map(|hp| hp[0] >= wr[0] && hp[0] <= wr[2] && hp[1] >= wr[1] && hp[1] <= wr[3])
+                .unwrap_or(false);
+
+            let (fill, stroke) = if selected {
+                (
+                    Color32::from_rgba_unmultiplied(66, 133, 244, 115),
+                    Stroke::new(1.2_f32, Color32::from_rgb(26, 115, 232)),
+                )
+            } else if hovered {
+                (
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 110),
+                    Stroke::new(1.2_f32, Color32::from_rgb(66, 133, 244)),
+                )
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 65),
+                    Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(66, 133, 244, 120)),
+                )
+            };
+            painter.rect_filled(srect, 2.0, fill);
+            painter.rect_stroke(srect, 2.0, stroke, StrokeKind::Inside);
+        }
+    }
+
+    if let Some((a, b)) = lens.drag_box {
+        let (min, max) = normalize_rect(a, b);
+        let drect = Rect::from_min_max(to_screen(min), to_screen(max));
+        painter.rect_filled(drect, 2.0, Color32::from_rgba_unmultiplied(66, 133, 244, 40));
+        painter.rect_stroke(
+            drect,
+            2.0,
+            Stroke::new(1.5_f32, Color32::from_rgb(26, 115, 232)),
+            StrokeKind::Inside,
+        );
+    }
+
+    None
 }
 
 // ----------------- Canvas Annotation Live Painter -----------------
