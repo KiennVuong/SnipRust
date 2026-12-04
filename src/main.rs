@@ -8,7 +8,7 @@ mod render;
 
 use std::f32::consts::TAU;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arboard::{Clipboard, ImageData};
@@ -24,7 +24,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTR
 use crate::capture::ScreenCapture;
 use crate::lens::{OcrOutput, TARGET_LANGS, TranslateOutput};
 use crate::model::{
-    Annotation, Document, PALETTE, ShapeKind, Tool, contrast_text_color, normalize_rect,
+    Annotation, Document, PALETTE, ResizeHandle, ShapeKind, Tool, contrast_text_color,
+    hit_test_rect_handle, normalize_rect, rect_handles, resize_rect_from_handle,
 };
 use crate::render::{FontBundle, render_annotated};
 
@@ -151,7 +152,22 @@ enum DragAction {
     NewLine { start: [f32; 2], current: [f32; 2] },
     NewArrow { start: [f32; 2], current: [f32; 2] },
     NewPen { points: Vec<[f32; 2]>, color: [u8; 4], stroke: f32 },
+    NewBlur { start: [f32; 2], current: [f32; 2] },
     MoveSelected { idx: usize, last_pos: [f32; 2], snapshot_taken: bool },
+    ResizeSelected {
+        idx: usize,
+        handle: ResizeHandle,
+        orig_a: [f32; 2],
+        orig_b: [f32; 2],
+        snapshot_taken: bool,
+    },
+    Erase { snapshot_taken: bool },
+    CropHandle {
+        handle: ResizeHandle,
+        orig_min: [f32; 2],
+        orig_max: [f32; 2],
+    },
+    CropMove { last_pos: [f32; 2] },
 }
 
 struct LensState {
@@ -275,7 +291,9 @@ struct SnipApp {
     start_hidden: bool,
     hwnd: Option<isize>,
     trigger_event: Option<isize>,
+    hotkey_tx: Option<Sender<Result<ScreenCapture, String>>>,
     hotkey_rx: Option<Receiver<Result<ScreenCapture, String>>>,
+    capture_delay_secs: u64,
     fonts: FontBundle,
     base_image: Option<RgbaImage>,
     base_texture: Option<TextureHandle>,
@@ -283,11 +301,14 @@ struct SnipApp {
 
     tool: Tool,
     last_shape: ShapeKind,
+    prev_tool_before_crop: Tool,
+    crop_rect: Option<([f32; 2], [f32; 2])>,
     show_subbar: bool,
 
     color: [u8; 4],
     highlighter_color: [u8; 4],
     stroke_size: f32,
+    blur_block_size: u32,
     font_size: f32,
     number_radius: f32,
     shape_filled: bool,
@@ -313,17 +334,22 @@ impl SnipApp {
             start_hidden: false,
             hwnd: None,
             trigger_event,
+            hotkey_tx: None,
             hotkey_rx: None,
+            capture_delay_secs: 0,
             fonts,
             base_image: None,
             base_texture: None,
             doc: Document::default(),
             tool: Tool::Shape(ShapeKind::Rect),
             last_shape: ShapeKind::Rect,
+            prev_tool_before_crop: Tool::Shape(ShapeKind::Rect),
+            crop_rect: None,
             show_subbar: true,
             color: PALETTE[0].1,             // Green #22C55E (matches SketchUp screenshot)
             highlighter_color: PALETTE[2].1, // Yellow
             stroke_size: 4.0,
+            blur_block_size: 12,
             font_size: 20.0,
             number_radius: 17.0,
             shape_filled: false,
@@ -355,14 +381,17 @@ impl SnipApp {
         self.drag = None;
         self.active_text = None;
         self.zoom = 1.0;
+        self.crop_rect = None;
+        if self.tool == Tool::Crop {
+            self.tool = self.prev_tool_before_crop;
+        }
         self.lens.reset();
         if self.tool == Tool::Lens {
             self.lens.auto_scan_pending = true;
         }
     }
 
-    fn do_capture_now(&mut self, ctx: &egui::Context, hwnd: Option<isize>) {
-        self.commit_active_text();
+    fn save_editor_window_geometry(&mut self, ctx: &egui::Context) {
         ctx.input(|i| {
             if let Some(outer) = i.viewport().outer_rect {
                 self.saved_editor_pos = Some(outer.min);
@@ -373,6 +402,18 @@ impl SnipApp {
                 }
             }
         });
+    }
+
+    fn do_capture_now(&mut self, ctx: &egui::Context, hwnd: Option<isize>) {
+        self.commit_active_text();
+        self.save_editor_window_geometry(ctx);
+
+        if self.capture_delay_secs > 0 {
+            if let Some(tx) = self.hotkey_tx.clone() {
+                hotkey::spawn_delayed_capture(hwnd, self.capture_delay_secs, tx, ctx.clone());
+                return;
+            }
+        }
 
         match capture::capture_after_hiding(hwnd) {
             Ok(cap) => self.enter_overlay(ctx, cap),
@@ -445,6 +486,10 @@ impl SnipApp {
         self.drag = None;
         self.active_text = None;
         self.zoom = 1.0;
+        self.crop_rect = None;
+        if self.tool == Tool::Crop {
+            self.tool = self.prev_tool_before_crop;
+        }
         self.lens.reset();
     }
 
@@ -604,18 +649,104 @@ impl SnipApp {
             return;
         };
         let rendered = render_annotated(base, &self.doc.annotations, &self.fonts);
-        let data = ImageData {
-            width: rendered.width() as usize,
-            height: rendered.height() as usize,
-            bytes: rendered.into_raw().into(),
-        };
-        match Clipboard::new().and_then(|mut cb| cb.set_image(data)) {
+        match write_image_to_clipboard(&rendered) {
             Ok(()) => {
                 self.clear_workspace();
-                self.set_status("Đã copy vào Clipboard!", false);
+                self.set_status("Đã copy bản chỉnh sửa vào Clipboard!", false);
                 hotkey::hide_to_background(self.hwnd);
             }
-            Err(e) => self.set_status(format!("Lỗi copy Clipboard: {e}"), true),
+            Err(e) => self.set_status(e, true),
+        }
+    }
+
+    fn apply_crop(&mut self, ctx: &egui::Context) {
+        let Some((cmin, cmax)) = self.crop_rect.take() else {
+            return;
+        };
+        let Some(base) = self.base_image.clone() else {
+            return;
+        };
+        let (bw, bh) = base.dimensions();
+        let cx = (cmin[0].round().max(0.0) as u32).min(bw.saturating_sub(1));
+        let cy = (cmin[1].round().max(0.0) as u32).min(bh.saturating_sub(1));
+        let cx1 = (cmax[0].round().max((cx + 1) as f32) as u32).min(bw);
+        let cy1 = (cmax[1].round().max((cy + 1) as f32) as u32).min(bh);
+        let cw = cx1.saturating_sub(cx).max(1);
+        let ch = cy1.saturating_sub(cy).max(1);
+
+        let cropped = base.view(cx, cy, cw, ch).to_image();
+        let size = [cropped.width() as usize, cropped.height() as usize];
+        let color_img = ColorImage::from_rgba_unmultiplied(size, cropped.as_raw());
+        let tex = ctx.load_texture("snip_base", color_img, TextureOptions::LINEAR);
+
+        // Keep existing annotations shifted to the new cropped origin
+        if !self.doc.annotations.is_empty() && (cx > 0 || cy > 0) {
+            self.doc.snapshot();
+            for ann in &mut self.doc.annotations {
+                ann.translate(-(cx as f32), -(cy as f32));
+            }
+        }
+        self.base_image = Some(cropped);
+        self.base_texture = Some(tex);
+        self.selected_idx = None;
+        self.drag = None;
+        self.zoom = 1.0;
+        self.lens.reset();
+        self.tool = self.prev_tool_before_crop;
+
+        if let Some(img) = &self.base_image {
+            let rendered = render_annotated(img, &self.doc.annotations, &self.fonts);
+            let _ = write_image_to_clipboard(&rendered);
+        }
+        self.set_status(format!("Đã cắt ảnh còn {cw}x{ch} px và cập nhật Clipboard!"), false);
+    }
+
+    fn cancel_crop(&mut self) {
+        self.crop_rect = None;
+        self.drag = None;
+        if self.tool == Tool::Crop {
+            self.tool = self.prev_tool_before_crop;
+        }
+    }
+
+    fn erase_at(&mut self, p: [f32; 2], tol: f32, snapshot_taken: &mut bool) {
+        if let Some(idx) = self.doc.hit_test_top(p, tol) {
+            if !*snapshot_taken {
+                self.doc.snapshot();
+                *snapshot_taken = true;
+            }
+            self.doc.annotations.remove(idx);
+            if self.selected_idx == Some(idx) {
+                self.selected_idx = None;
+            } else if let Some(sel) = self.selected_idx {
+                if sel > idx {
+                    self.selected_idx = Some(sel - 1);
+                }
+            }
+        }
+    }
+
+    fn update_selected_shape_style(&mut self, update_color: bool, update_stroke: bool, update_filled: bool) {
+        let Some(idx) = self.selected_idx else {
+            return;
+        };
+        let Some(ann) = self.doc.annotations.get(idx) else {
+            return;
+        };
+        let mut updated = ann.clone();
+        let mut changed = false;
+        if update_color {
+            changed |= updated.set_color(self.color);
+        }
+        if update_stroke {
+            changed |= updated.set_stroke(self.stroke_size);
+        }
+        if update_filled {
+            changed |= updated.set_filled(self.shape_filled);
+        }
+        if changed {
+            self.doc.snapshot();
+            self.doc.annotations[idx] = updated;
         }
     }
 
@@ -677,6 +808,20 @@ impl SnipApp {
 
     fn select_tool(&mut self, tool: Tool) {
         self.commit_active_text();
+        if tool == Tool::Crop {
+            if self.base_image.is_none() {
+                return;
+            }
+            if self.tool != Tool::Crop {
+                self.prev_tool_before_crop = self.tool;
+            }
+            if let Some(img) = &self.base_image {
+                self.crop_rect = Some(([0.0, 0.0], [img.width() as f32, img.height() as f32]));
+            }
+            self.selected_idx = None;
+        } else {
+            self.crop_rect = None;
+        }
         if let Tool::Shape(sk) = tool {
             self.last_shape = sk;
         }
@@ -727,10 +872,14 @@ impl SnipApp {
                 plain && i.key_pressed(Key::T),
                 plain && i.key_pressed(Key::N),
                 plain && i.key_pressed(Key::Q),
+                plain && i.key_pressed(Key::E),
+                plain && i.key_pressed(Key::B),
+                plain && i.key_pressed(Key::C),
+                plain && i.key_pressed(Key::Enter),
             )
         });
 
-        let (cmd_n, cmd_c, cmd_v, cmd_s, cmd_z, cmd_y, del, esc, kv, kp, kh, kr, ko, kl, ka, kt, kn, kq) = keys;
+        let (cmd_n, cmd_c, cmd_v, cmd_s, cmd_z, cmd_y, del, esc, kv, kp, kh, kr, ko, kl, ka, kt, kn, kq, ke, kb, kc, kenter) = keys;
 
         if cmd_n {
             self.pending_capture = true;
@@ -775,12 +924,18 @@ impl SnipApp {
         if esc {
             if self.active_text.is_some() {
                 self.active_text = None;
+            } else if self.tool == Tool::Crop {
+                self.cancel_crop();
             } else if self.tool == Tool::Lens && self.lens.has_selection() {
                 self.lens.clear_selection();
             } else {
                 self.discard_and_hide();
                 return;
             }
+        }
+        if kenter && self.tool == Tool::Crop {
+            self.apply_crop(ctx);
+            return;
         }
 
         if kv {
@@ -789,6 +944,10 @@ impl SnipApp {
             self.select_tool(Tool::Pen);
         } else if kh {
             self.select_tool(Tool::Highlighter);
+        } else if ke {
+            self.select_tool(Tool::Eraser);
+        } else if kb {
+            self.select_tool(Tool::Blur);
         } else if kr {
             self.select_tool(Tool::Shape(ShapeKind::Rect));
         } else if ko {
@@ -801,6 +960,8 @@ impl SnipApp {
             self.select_tool(Tool::Text);
         } else if kn {
             self.select_tool(Tool::Number);
+        } else if kc {
+            self.select_tool(Tool::Crop);
         } else if kq {
             self.select_tool(Tool::Lens);
         }
@@ -819,7 +980,7 @@ impl SnipApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
 
-                    // Left: [+ New] + [Paste]
+                    // Left: [+ New] + [Delay] + [Paste]
                     let new_btn = egui::Button::new(
                         RichText::new("+ New")
                             .size(13.5)
@@ -833,6 +994,22 @@ impl SnipApp {
                     if ui.add(new_btn).on_hover_text("Chụp vùng màn hình mới (PrtScr hoặc Ctrl+N)").clicked() {
                         self.pending_capture = true;
                     }
+
+                    let delay_label = match self.capture_delay_secs {
+                        0 => "0s",
+                        3 => "3s",
+                        _ => "5s",
+                    };
+                    egui::ComboBox::from_id_salt("capture_delay_combo")
+                        .selected_text(format!("⏱ {delay_label}"))
+                        .width(54.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.capture_delay_secs, 0, "Không trễ (0s)");
+                            ui.selectable_value(&mut self.capture_delay_secs, 3, "Trễ 3 giây");
+                            ui.selectable_value(&mut self.capture_delay_secs, 5, "Trễ 5 giây");
+                        })
+                        .response
+                        .on_hover_text("Hẹn giờ chụp để kịp mở menu chuột phải hoặc tooltip");
 
                     if icon_button(ui, false, "Dán ảnh từ Clipboard (Ctrl+V)", |p, r, fg| {
                         draw_icon_paste(p, r, fg);
@@ -871,6 +1048,26 @@ impl SnipApp {
                     .clicked()
                     {
                         self.select_tool(Tool::Highlighter);
+                    }
+
+                    if icon_button(ui, self.tool == Tool::Eraser, "Cục tẩy xóa nét / hình (E)", |p, r, fg| {
+                        draw_icon_eraser(p, r, fg);
+                    })
+                    .clicked()
+                    {
+                        self.select_tool(Tool::Eraser);
+                    }
+
+                    if icon_button(ui, self.tool == Tool::Blur, "Làm mờ / Che thông tin nhạy cảm (B)", |p, r, fg| {
+                        draw_icon_blur(p, r, fg);
+                    })
+                    .clicked()
+                    {
+                        if self.tool == Tool::Blur {
+                            self.show_subbar = !self.show_subbar;
+                        } else {
+                            self.select_tool(Tool::Blur);
+                        }
                     }
 
                     let is_shape = matches!(self.tool, Tool::Shape(_));
@@ -921,6 +1118,30 @@ impl SnipApp {
                             self.show_subbar = !self.show_subbar;
                         } else {
                             self.select_tool(Tool::Number);
+                        }
+                    }
+
+                    // Image Crop tool (C)
+                    let has_img_crop = self.base_image.is_some();
+                    if icon_button_enabled(
+                        ui,
+                        has_img_crop,
+                        "Cắt ảnh sau khi chụp (C)",
+                        |p, r, fg| {
+                            let col = if self.tool == Tool::Crop {
+                                Color32::from_rgb(0, 88, 168)
+                            } else {
+                                fg
+                            };
+                            draw_icon_crop(p, r, col);
+                        },
+                    )
+                    .clicked()
+                    {
+                        if self.tool == Tool::Crop {
+                            self.cancel_crop();
+                        } else {
+                            self.select_tool(Tool::Crop);
                         }
                     }
 
@@ -1068,14 +1289,17 @@ impl SnipApp {
                                         self.select_tool(Tool::Shape(ShapeKind::Arrow));
                                     }
 
+                                    let prev_filled = self.shape_filled;
                                     if matches!(active_shape, ShapeKind::Rect | ShapeKind::Oval) {
                                         toolbar_divider(ui);
                                         ui.checkbox(&mut self.shape_filled, "Fill");
                                     }
 
                                     toolbar_divider(ui);
+                                    let prev_color = self.color;
                                     ui_color_swatches(ui, &mut self.color);
                                     toolbar_divider(ui);
+                                    let prev_stroke = self.stroke_size;
                                     ui.label(RichText::new("Nét").small().color(Color32::from_rgb(75, 85, 99)));
                                     ui.add(
                                         egui::Slider::new(&mut self.stroke_size, 2.0..=12.0)
@@ -1083,6 +1307,96 @@ impl SnipApp {
                                             .step_by(1.0),
                                     );
                                     ui.label(RichText::new(format!("{:.0}", self.stroke_size)).small());
+
+                                    let c_chg = self.color != prev_color;
+                                    let s_chg = (self.stroke_size - prev_stroke).abs() > 0.01;
+                                    let f_chg = self.shape_filled != prev_filled;
+                                    if c_chg || s_chg || f_chg {
+                                        self.update_selected_shape_style(c_chg, s_chg, f_chg);
+                                    }
+                                }
+                                Tool::Eraser => {
+                                    ui.label(
+                                        RichText::new("Click hoặc kéo qua nét vẽ / hình để tẩy")
+                                            .small()
+                                            .color(Color32::from_rgb(75, 85, 99)),
+                                    );
+                                    if !self.doc.annotations.is_empty() {
+                                        toolbar_divider(ui);
+                                        if ui.small_button("Xóa hết tất cả").clicked() {
+                                            self.doc.clear();
+                                            self.selected_idx = None;
+                                        }
+                                    }
+                                }
+                                Tool::Blur => {
+                                    let prev_bs = self.blur_block_size;
+                                    ui.label(RichText::new("Mức mờ").small().color(Color32::from_rgb(75, 85, 99)));
+                                    ui.add(
+                                        egui::Slider::new(&mut self.blur_block_size, 6..=28)
+                                            .show_value(false),
+                                    );
+                                    ui.label(RichText::new(format!("{}px", self.blur_block_size)).small());
+                                    if self.blur_block_size != prev_bs {
+                                        if let Some(idx) = self.selected_idx {
+                                            if let Some(ann) = self.doc.annotations.get(idx) {
+                                                let mut updated = ann.clone();
+                                                if updated.set_blur_block_size(self.blur_block_size) {
+                                                    self.doc.snapshot();
+                                                    self.doc.annotations[idx] = updated;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    toolbar_divider(ui);
+                                    ui.label(
+                                        RichText::new("Kéo khung để che SĐT, mật khẩu, địa chỉ...")
+                                            .small()
+                                            .color(Color32::from_rgb(75, 85, 99)),
+                                    );
+                                }
+                                Tool::Crop => {
+                                    let mut do_apply = false;
+                                    let mut do_reset = false;
+                                    let mut do_cancel = false;
+                                    if let Some((cmin, cmax)) = self.crop_rect {
+                                        let cw = (cmax[0] - cmin[0]).round().max(1.0) as u32;
+                                        let ch = (cmax[1] - cmin[1]).round().max(1.0) as u32;
+                                        ui.label(
+                                            RichText::new(format!("Khung cắt: {cw} × {ch} px"))
+                                                .small()
+                                                .strong()
+                                                .color(Color32::from_rgb(31, 41, 55)),
+                                        );
+                                        toolbar_divider(ui);
+                                    }
+                                    let apply_btn = egui::Button::new(
+                                        RichText::new("Áp dụng (Enter)")
+                                            .small()
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(0, 103, 192))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(vec2(96.0, 22.0));
+                                    if ui.add(apply_btn).clicked() {
+                                        do_apply = true;
+                                    }
+                                    if ui.small_button("Đặt lại").clicked() {
+                                        do_reset = true;
+                                    }
+                                    if ui.small_button("Hủy (Esc)").clicked() {
+                                        do_cancel = true;
+                                    }
+                                    if do_apply {
+                                        self.apply_crop(ctx);
+                                    } else if do_reset {
+                                        if let Some(img) = &self.base_image {
+                                            self.crop_rect = Some(([0.0, 0.0], [img.width() as f32, img.height() as f32]));
+                                        }
+                                    } else if do_cancel {
+                                        self.cancel_crop();
+                                    }
                                 }
                                 Tool::Pen => {
                                     ui_color_swatches(ui, &mut self.color);
@@ -1515,7 +1829,7 @@ impl SnipApp {
                     if let Some(img) = &self.base_image {
                         ui.label(
                             RichText::new(format!(
-                                "{} x {} px  |  Ctrl+C: Copy & ẩn  |  Esc: Bỏ  |  PrtScr: Chụp mới  |  Zoom {:.0}%",
+                                "{} x {} px  |  Đã tự copy ảnh gốc  |  Ctrl+C: Copy bản sửa & ẩn  |  Esc: Bỏ  |  Zoom {:.0}%",
                                 img.width(),
                                 img.height(),
                                 self.zoom * 100.0
@@ -1644,26 +1958,10 @@ impl SnipApp {
                             Rect::from_center_size(pos2(outer_rect.center().x, center_y), disp_size);
 
                         let resp = ui.interact(
-                            img_rect,
+                            img_rect.expand(8.0),
                             ui.id().with("snip_canvas"),
                             Sense::click_and_drag(),
                         );
-
-                        if resp.hovered() {
-                            let icon = match self.tool {
-                                Tool::Select => CursorIcon::Default,
-                                Tool::Text => CursorIcon::Text,
-                                Tool::Lens => {
-                                    if self.lens.region_select_mode {
-                                        CursorIcon::Crosshair
-                                    } else {
-                                        CursorIcon::Text
-                                    }
-                                }
-                                _ => CursorIcon::Crosshair,
-                            };
-                            ctx.set_cursor_icon(icon);
-                        }
 
                         let to_screen = |p: [f32; 2]| -> Pos2 {
                             pos2(img_rect.min.x + p[0] * scale, img_rect.min.y + p[1] * scale)
@@ -1674,6 +1972,48 @@ impl SnipApp {
                                 ((p.y - img_rect.min.y) / scale).clamp(0.0, img_size.y),
                             ]
                         };
+
+                        let handle_tol = (10.0 / scale).max(7.0);
+                        let hit_tol = (10.0 / scale).max(6.0);
+                        if resp.hovered() {
+                            let hover_img = resp.hover_pos().map(&to_image);
+                            let icon = if self.tool == Tool::Crop {
+                                if let (Some(hp), Some((cmin, cmax))) = (hover_img, self.crop_rect) {
+                                    if let Some(h) = hit_test_rect_handle(cmin, cmax, hp, handle_tol * 1.2) {
+                                        cursor_for_handle(h)
+                                    } else if hp[0] >= cmin[0] && hp[0] <= cmax[0] && hp[1] >= cmin[1] && hp[1] <= cmax[1] {
+                                        CursorIcon::Grab
+                                    } else {
+                                        CursorIcon::Crosshair
+                                    }
+                                } else {
+                                    CursorIcon::Crosshair
+                                }
+                            } else if let (Some(hp), Some(idx)) = (hover_img, self.selected_idx) {
+                                let can_manip = matches!(
+                                    self.tool,
+                                    Tool::Select | Tool::Shape(_) | Tool::Blur | Tool::Text | Tool::Number
+                                );
+                                if can_manip {
+                                    if let Some(ann) = self.doc.annotations.get(idx) {
+                                        if let Some(h) = ann.hit_test_handle(hp, handle_tol) {
+                                            cursor_for_handle(h)
+                                        } else if ann.hit_test(hp, hit_tol) {
+                                            CursorIcon::Grab
+                                        } else {
+                                            default_tool_cursor(self.tool, self.lens.region_select_mode)
+                                        }
+                                    } else {
+                                        default_tool_cursor(self.tool, self.lens.region_select_mode)
+                                    }
+                                } else {
+                                    default_tool_cursor(self.tool, self.lens.region_select_mode)
+                                }
+                            } else {
+                                default_tool_cursor(self.tool, self.lens.region_select_mode)
+                            };
+                            ctx.set_cursor_icon(icon);
+                        }
 
                         // Soft drop shadow behind screenshot (Windows 11 Snipping Tool look)
                         ui.painter().rect_filled(
@@ -1705,18 +2045,28 @@ impl SnipApp {
                                     continue;
                                 }
                             }
-                            paint_annotation(&painter, ann, &to_screen, scale);
+                            paint_annotation(&painter, ann, self.base_image.as_ref(), &to_screen, scale);
 
                             if self.selected_idx == Some(idx) {
                                 let (bmin, bmax) = ann.bounds();
                                 let srect =
                                     Rect::from_min_max(to_screen(bmin), to_screen(bmax)).expand(4.0);
-                                painter.rect_stroke(
+                                let hpainter = ui.painter().with_clip_rect(img_rect.expand(10.0));
+                                hpainter.rect_stroke(
                                     srect,
                                     3.0,
-                                    Stroke::new(1.5_f32, Color32::from_rgb(0, 103, 192)),
+                                    Stroke::new(1.4_f32, Color32::from_rgb(0, 103, 192)),
                                     StrokeKind::Outside,
                                 );
+                                for (_, hpos) in ann.handles() {
+                                    let sp = to_screen(hpos);
+                                    hpainter.circle_filled(sp, 5.0, Color32::WHITE);
+                                    hpainter.circle_stroke(
+                                        sp,
+                                        5.0,
+                                        Stroke::new(1.8_f32, Color32::from_rgb(0, 103, 192)),
+                                    );
+                                }
                             }
                         }
 
@@ -1732,7 +2082,7 @@ impl SnipApp {
                                         stroke: self.stroke_size,
                                         filled: self.shape_filled,
                                     };
-                                    paint_annotation(&painter, &preview, &to_screen, scale);
+                                    paint_annotation(&painter, &preview, self.base_image.as_ref(), &to_screen, scale);
                                 }
                                 DragAction::NewOval { start, current } => {
                                     let (min, max) = normalize_rect(*start, *current);
@@ -1743,7 +2093,7 @@ impl SnipApp {
                                         stroke: self.stroke_size,
                                         filled: self.shape_filled,
                                     };
-                                    paint_annotation(&painter, &preview, &to_screen, scale);
+                                    paint_annotation(&painter, &preview, self.base_image.as_ref(), &to_screen, scale);
                                 }
                                 DragAction::NewLine { start, current } => {
                                     let preview = Annotation::Line {
@@ -1752,7 +2102,7 @@ impl SnipApp {
                                         color: self.color,
                                         stroke: self.stroke_size,
                                     };
-                                    paint_annotation(&painter, &preview, &to_screen, scale);
+                                    paint_annotation(&painter, &preview, self.base_image.as_ref(), &to_screen, scale);
                                 }
                                 DragAction::NewArrow { start, current } => {
                                     let preview = Annotation::Arrow {
@@ -1761,7 +2111,7 @@ impl SnipApp {
                                         color: self.color,
                                         stroke: self.stroke_size,
                                     };
-                                    paint_annotation(&painter, &preview, &to_screen, scale);
+                                    paint_annotation(&painter, &preview, self.base_image.as_ref(), &to_screen, scale);
                                 }
                                 DragAction::NewPen { points, color, stroke } => {
                                     let preview = Annotation::Pen {
@@ -1769,9 +2119,77 @@ impl SnipApp {
                                         color: *color,
                                         stroke: *stroke,
                                     };
-                                    paint_annotation(&painter, &preview, &to_screen, scale);
+                                    paint_annotation(&painter, &preview, self.base_image.as_ref(), &to_screen, scale);
                                 }
-                                DragAction::MoveSelected { .. } => {}
+                                DragAction::NewBlur { start, current } => {
+                                    let (min, max) = normalize_rect(*start, *current);
+                                    let preview = Annotation::Blur {
+                                        min,
+                                        max,
+                                        block_size: self.blur_block_size,
+                                    };
+                                    paint_annotation(&painter, &preview, self.base_image.as_ref(), &to_screen, scale);
+                                    let srect = Rect::from_min_max(to_screen(min), to_screen(max));
+                                    painter.rect_stroke(
+                                        srect,
+                                        0.0,
+                                        Stroke::new(1.5_f32, Color32::from_rgb(0, 103, 192)),
+                                        StrokeKind::Outside,
+                                    );
+                                }
+                                DragAction::MoveSelected { .. }
+                                | DragAction::ResizeSelected { .. }
+                                | DragAction::Erase { .. }
+                                | DragAction::CropHandle { .. }
+                                | DragAction::CropMove { .. } => {}
+                            }
+                        }
+
+                        // Paint Windows 11 Snipping Tool Crop overlay + 8 handles
+                        if self.tool == Tool::Crop {
+                            if let Some((cmin, cmax)) = self.crop_rect {
+                                let crect = Rect::from_min_max(to_screen(cmin), to_screen(cmax));
+                                let dim = Color32::from_rgba_unmultiplied(0, 0, 0, 125);
+                                // 4 dim strips outside crop box
+                                painter.rect_filled(
+                                    Rect::from_min_max(img_rect.min, pos2(img_rect.max.x, crect.min.y)),
+                                    0.0,
+                                    dim,
+                                );
+                                painter.rect_filled(
+                                    Rect::from_min_max(pos2(img_rect.min.x, crect.max.y), img_rect.max),
+                                    0.0,
+                                    dim,
+                                );
+                                painter.rect_filled(
+                                    Rect::from_min_max(pos2(img_rect.min.x, crect.min.y), pos2(crect.min.x, crect.max.y)),
+                                    0.0,
+                                    dim,
+                                );
+                                painter.rect_filled(
+                                    Rect::from_min_max(pos2(crect.max.x, crect.min.y), pos2(img_rect.max.x, crect.max.y)),
+                                    0.0,
+                                    dim,
+                                );
+
+                                let cpainter = ui.painter().with_clip_rect(img_rect.expand(10.0));
+                                cpainter.rect_stroke(
+                                    crect,
+                                    0.0,
+                                    Stroke::new(2.0_f32, Color32::WHITE),
+                                    StrokeKind::Outside,
+                                );
+                                for (_, hpos) in rect_handles(cmin, cmax) {
+                                    let sp = to_screen(hpos);
+                                    let hbox = Rect::from_center_size(sp, vec2(10.0, 10.0));
+                                    cpainter.rect_filled(hbox, 2.0, Color32::WHITE);
+                                    cpainter.rect_stroke(
+                                        hbox,
+                                        2.0,
+                                        Stroke::new(1.8_f32, Color32::from_rgb(0, 103, 192)),
+                                        StrokeKind::Outside,
+                                    );
+                                }
                             }
                         }
 
@@ -1885,9 +2303,10 @@ impl SnipApp {
         scale: f32,
     ) {
         let hit_tol = (10.0 / scale).max(6.0);
+        let handle_tol = (10.0 / scale).max(7.0);
 
         // Double-click existing text to edit
-        if resp.double_clicked() {
+        if resp.double_clicked() && self.tool != Tool::Crop && self.tool != Tool::Eraser {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let p = to_image(pos);
                 if let Some(idx) = self.doc.hit_test_top(p, hit_tol) {
@@ -1904,11 +2323,16 @@ impl SnipApp {
             }
         }
 
-        // Single click tools: Number stamp, Text placement, Select
+        // Single click tools: Eraser, Number stamp, Text placement, Select, Shape select
         if resp.clicked() && self.active_text.is_none() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let p = to_image(pos);
                 match self.tool {
+                    Tool::Eraser => {
+                        let mut snap = false;
+                        self.erase_at(p, hit_tol * 1.2, &mut snap);
+                        return;
+                    }
                     Tool::Number => {
                         let idx = self.doc.add_number(p, self.color, self.number_radius);
                         self.selected_idx = Some(idx);
@@ -1927,6 +2351,10 @@ impl SnipApp {
                         self.selected_idx = self.doc.hit_test_top(p, hit_tol);
                         return;
                     }
+                    Tool::Shape(_) | Tool::Blur => {
+                        self.selected_idx = self.doc.hit_test_top(p, hit_tol);
+                        return;
+                    }
                     Tool::Lens => {
                         if !self.lens.region_select_mode {
                             self.handle_lens_click(p);
@@ -1942,6 +2370,54 @@ impl SnipApp {
         if resp.drag_started() && self.active_text.is_none() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let p = to_image(pos);
+
+                // Priority 1: Crop mode handles / move
+                if self.tool == Tool::Crop {
+                    if let Some((cmin, cmax)) = self.crop_rect {
+                        if let Some(h) = hit_test_rect_handle(cmin, cmax, p, handle_tol * 1.4) {
+                            self.drag = Some(DragAction::CropHandle {
+                                handle: h,
+                                orig_min: cmin,
+                                orig_max: cmax,
+                            });
+                        } else if p[0] >= cmin[0] && p[0] <= cmax[0] && p[1] >= cmin[1] && p[1] <= cmax[1] {
+                            self.drag = Some(DragAction::CropMove { last_pos: p });
+                        }
+                    }
+                    return;
+                }
+
+                // Priority 2: Resize or move the currently selected shape even without switching to Select!
+                let can_manip = matches!(
+                    self.tool,
+                    Tool::Select | Tool::Shape(_) | Tool::Text | Tool::Number
+                );
+                if can_manip {
+                    if let Some(idx) = self.selected_idx {
+                        if let Some(ann) = self.doc.annotations.get(idx) {
+                            if let Some(handle) = ann.hit_test_handle(p, handle_tol) {
+                                let (orig_a, orig_b) = ann.resize_anchors();
+                                self.drag = Some(DragAction::ResizeSelected {
+                                    idx,
+                                    handle,
+                                    orig_a,
+                                    orig_b,
+                                    snapshot_taken: false,
+                                });
+                                return;
+                            }
+                            if ann.hit_test(p, hit_tol) {
+                                self.drag = Some(DragAction::MoveSelected {
+                                    idx,
+                                    last_pos: p,
+                                    snapshot_taken: false,
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
+
                 match self.tool {
                     Tool::Shape(ShapeKind::Rect) => {
                         self.selected_idx = None;
@@ -1977,6 +2453,15 @@ impl SnipApp {
                             stroke: (self.stroke_size * 4.0).clamp(14.0, 36.0),
                         });
                     }
+                    Tool::Eraser => {
+                        let mut snap = false;
+                        self.erase_at(p, hit_tol * 1.2, &mut snap);
+                        self.drag = Some(DragAction::Erase { snapshot_taken: snap });
+                    }
+                    Tool::Blur => {
+                        self.selected_idx = None;
+                        self.drag = Some(DragAction::NewBlur { start: p, current: p });
+                    }
                     Tool::Select => {
                         if let Some(idx) = self.doc.hit_test_top(p, hit_tol) {
                             self.selected_idx = Some(idx);
@@ -1989,7 +2474,7 @@ impl SnipApp {
                             self.selected_idx = None;
                         }
                     }
-                    Tool::Number | Tool::Text => {}
+                    Tool::Number | Tool::Text | Tool::Crop => {}
                     Tool::Lens => {
                         self.lens.drag_box = Some((p, p));
                         if !self.lens.region_select_mode {
@@ -2013,12 +2498,14 @@ impl SnipApp {
                         }
                     }
                 }
+                let mut erase_snap: Option<bool> = None;
                 if let Some(drag) = &mut self.drag {
                     match drag {
                         DragAction::NewRect { current, .. }
                         | DragAction::NewOval { current, .. }
                         | DragAction::NewLine { current, .. }
-                        | DragAction::NewArrow { current, .. } => {
+                        | DragAction::NewArrow { current, .. }
+                        | DragAction::NewBlur { current, .. } => {
                             *current = p;
                         }
                         DragAction::NewPen { points, .. } => {
@@ -2048,6 +2535,60 @@ impl SnipApp {
                                 *last_pos = p;
                             }
                         }
+                        DragAction::ResizeSelected {
+                            idx,
+                            handle,
+                            orig_a,
+                            orig_b,
+                            snapshot_taken,
+                        } => {
+                            if !*snapshot_taken {
+                                self.doc.snapshot();
+                                *snapshot_taken = true;
+                            }
+                            if let Some(ann) = self.doc.annotations.get_mut(*idx) {
+                                ann.apply_handle_drag(*handle, *orig_a, *orig_b, p);
+                            }
+                        }
+                        DragAction::Erase { snapshot_taken } => {
+                            erase_snap = Some(*snapshot_taken);
+                        }
+                        DragAction::CropHandle {
+                            handle,
+                            orig_min,
+                            orig_max,
+                        } => {
+                            let (nmin, nmax) =
+                                resize_rect_from_handle(*orig_min, *orig_max, *handle, p, 16.0);
+                            if let Some(img) = &self.base_image {
+                                let bw = img.width() as f32;
+                                let bh = img.height() as f32;
+                                self.crop_rect = Some((
+                                    [nmin[0].clamp(0.0, bw), nmin[1].clamp(0.0, bh)],
+                                    [nmax[0].clamp(0.0, bw), nmax[1].clamp(0.0, bh)],
+                                ));
+                            }
+                        }
+                        DragAction::CropMove { last_pos } => {
+                            let dx = p[0] - last_pos[0];
+                            let dy = p[1] - last_pos[1];
+                            if let (Some((cmin, cmax)), Some(img)) = (self.crop_rect, &self.base_image) {
+                                let bw = img.width() as f32;
+                                let bh = img.height() as f32;
+                                let w = cmax[0] - cmin[0];
+                                let h = cmax[1] - cmin[1];
+                                let nx0 = (cmin[0] + dx).clamp(0.0, (bw - w).max(0.0));
+                                let ny0 = (cmin[1] + dy).clamp(0.0, (bh - h).max(0.0));
+                                self.crop_rect = Some(([nx0, ny0], [nx0 + w, ny0 + h]));
+                            }
+                            *last_pos = p;
+                        }
+                    }
+                }
+                if let Some(mut snap) = erase_snap {
+                    self.erase_at(p, hit_tol * 1.2, &mut snap);
+                    if let Some(DragAction::Erase { snapshot_taken }) = &mut self.drag {
+                        *snapshot_taken = snap;
                     }
                 }
             }
@@ -2130,7 +2671,22 @@ impl SnipApp {
                             self.selected_idx = Some(self.doc.annotations.len() - 1);
                         }
                     }
-                    DragAction::MoveSelected { .. } => {}
+                    DragAction::NewBlur { start, current } => {
+                        let (min, max) = normalize_rect(start, current);
+                        if (max[0] - min[0]) >= 6.0 && (max[1] - min[1]) >= 6.0 {
+                            self.doc.push(Annotation::Blur {
+                                min,
+                                max,
+                                block_size: self.blur_block_size,
+                            });
+                            self.selected_idx = Some(self.doc.annotations.len() - 1);
+                        }
+                    }
+                    DragAction::MoveSelected { .. }
+                    | DragAction::ResizeSelected { .. }
+                    | DragAction::Erase { .. }
+                    | DragAction::CropHandle { .. }
+                    | DragAction::CropMove { .. } => {}
                 }
             }
         }
@@ -2284,9 +2840,16 @@ impl SnipApp {
 
         if let Some(cropped) = finished_crop {
             let (w, h) = (cropped.width(), cropped.height());
+            let auto_copy_res = write_image_to_clipboard(&cropped);
             self.exit_overlay_to_editor(ctx);
             self.load_image(ctx, cropped);
-            self.set_status(format!("Đã chụp {w}x{h} px — Ctrl+C để copy vào Clipboard, Esc để bỏ"), false);
+            match auto_copy_res {
+                Ok(()) => self.set_status(
+                    format!("Đã chụp {w}x{h} px và tự copy vào Clipboard — sửa xong bấm Ctrl+C để copy bản mới"),
+                    false,
+                ),
+                Err(e) => self.set_status(format!("Đã chụp {w}x{h} px ({e})"), true),
+            }
         }
     }
 }
@@ -2297,6 +2860,7 @@ impl eframe::App for SnipApp {
             if let Some(h) = extract_hwnd(frame) {
                 self.hwnd = Some(h);
                 let (tx, rx) = mpsc::channel();
+                self.hotkey_tx = Some(tx.clone());
                 self.hotkey_rx = Some(rx);
                 hotkey::spawn_global_listener(h, self.trigger_event.take(), tx, ctx.clone());
                 if self.start_hidden {
@@ -2563,6 +3127,83 @@ fn draw_icon_paste(p: &egui::Painter, r: Rect, fg: Color32) {
     p.rect_filled(clip, 1.0, fg);
 }
 
+fn write_image_to_clipboard(img: &RgbaImage) -> Result<(), String> {
+    let data = ImageData {
+        width: img.width() as usize,
+        height: img.height() as usize,
+        bytes: img.as_raw().as_slice().into(),
+    };
+    Clipboard::new()
+        .and_then(|mut cb| cb.set_image(data))
+        .map_err(|e| format!("Lỗi copy Clipboard: {e}"))
+}
+
+fn cursor_for_handle(h: ResizeHandle) -> CursorIcon {
+    match h {
+        ResizeHandle::TopLeft | ResizeHandle::BottomRight => CursorIcon::ResizeNwSe,
+        ResizeHandle::TopRight | ResizeHandle::BottomLeft => CursorIcon::ResizeNeSw,
+        ResizeHandle::Top | ResizeHandle::Bottom => CursorIcon::ResizeVertical,
+        ResizeHandle::Left | ResizeHandle::Right => CursorIcon::ResizeHorizontal,
+        ResizeHandle::LineStart | ResizeHandle::LineEnd => CursorIcon::Grab,
+    }
+}
+
+fn default_tool_cursor(tool: Tool, lens_region_mode: bool) -> CursorIcon {
+    match tool {
+        Tool::Select => CursorIcon::Default,
+        Tool::Text => CursorIcon::Text,
+        Tool::Lens => {
+            if lens_region_mode {
+                CursorIcon::Crosshair
+            } else {
+                CursorIcon::Text
+            }
+        }
+        _ => CursorIcon::Crosshair,
+    }
+}
+
+fn draw_icon_eraser(p: &egui::Painter, r: Rect, fg: Color32) {
+    let s = Stroke::new(1.6_f32, fg);
+    // Slanted parallelogram eraser body + bottom baseline
+    let pts = vec![
+        pos2(r.min.x + 6.0, r.min.y + 3.0),
+        pos2(r.max.x - 2.0, r.min.y + 3.0),
+        pos2(r.max.x - 6.0, r.max.y - 3.0),
+        pos2(r.min.x + 2.0, r.max.y - 3.0),
+    ];
+    p.add(Shape::convex_polygon(pts, Color32::TRANSPARENT, s));
+    p.line_segment(
+        [pos2(r.min.x + 2.0, r.max.y - 2.0), pos2(r.max.x - 1.0, r.max.y - 2.0)],
+        s,
+    );
+}
+
+fn draw_icon_crop(p: &egui::Painter, r: Rect, fg: Color32) {
+    let s = Stroke::new(1.7_f32, fg);
+    // Top-left to bottom-right overlapping L-brackets (classic crop icon)
+    p.line_segment([pos2(r.min.x + 4.0, r.min.y + 1.0), pos2(r.min.x + 4.0, r.max.y - 4.0)], s);
+    p.line_segment([pos2(r.min.x + 4.0, r.max.y - 4.0), pos2(r.max.x - 1.0, r.max.y - 4.0)], s);
+    p.line_segment([pos2(r.min.x + 1.0, r.min.y + 4.0), pos2(r.max.x - 4.0, r.min.y + 4.0)], s);
+    p.line_segment([pos2(r.max.x - 4.0, r.min.y + 4.0), pos2(r.max.x - 4.0, r.max.y - 1.0)], s);
+}
+
+fn draw_icon_blur(p: &egui::Painter, r: Rect, fg: Color32) {
+    // Crisp 3x3 mosaic checkerboard icon for Blur / Redact
+    let cell_w = (r.width() - 2.0) / 3.0;
+    let cell_h = (r.height() - 2.0) / 3.0;
+    let soft = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 85);
+    for row in 0..3 {
+        for col in 0..3 {
+            let x0 = r.min.x + 1.0 + col as f32 * cell_w;
+            let y0 = r.min.y + 1.0 + row as f32 * cell_h;
+            let cell = Rect::from_min_size(pos2(x0, y0), vec2(cell_w - 0.8, cell_h - 0.8));
+            let fill = if (row + col) % 2 == 0 { fg } else { soft };
+            p.rect_filled(cell, 1.0, fill);
+        }
+    }
+}
+
 fn draw_icon_lens(p: &egui::Painter, r: Rect, fg: Color32) {
     let s = Stroke::new(1.7_f32, fg);
     let c = 5.0;
@@ -2746,6 +3387,7 @@ fn oval_points(rect: Rect, steps: usize) -> Vec<Pos2> {
 fn paint_annotation(
     painter: &egui::Painter,
     ann: &Annotation,
+    base_image: Option<&RgbaImage>,
     to_screen: &impl Fn([f32; 2]) -> Pos2,
     scale: f32,
 ) {
@@ -2867,6 +3509,44 @@ fn paint_annotation(
                 FontId::proportional(fs),
                 c32(contrast_text_color(*color)),
             );
+        }
+        Annotation::Blur { min, max, block_size } => {
+            let Some(img) = base_image else {
+                let rect = Rect::from_min_max(to_screen(*min), to_screen(*max));
+                painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(120, 120, 120, 220));
+                return;
+            };
+            let (iw, ih) = img.dimensions();
+            let x0 = min[0].min(max[0]).floor().clamp(0.0, iw as f32) as u32;
+            let y0 = min[1].min(max[1]).floor().clamp(0.0, ih as f32) as u32;
+            let x1 = min[0].max(max[0]).ceil().clamp(0.0, iw as f32) as u32;
+            let y1 = min[1].max(max[1]).ceil().clamp(0.0, ih as f32) as u32;
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            // Cap live preview quads to ~2500 tiles so even full-screen blurs stay 60+ FPS
+            let area = (x1 - x0) as f32 * (y1 - y0) as f32;
+            let min_step = (area / 2500.0).sqrt().ceil() as u32;
+            let step = (*block_size).clamp(4, 40).max(min_step).max(1);
+
+            let mut by = y0;
+            while by < y1 {
+                let by_end = (by + step).min(y1);
+                let sy = ((by + by_end) / 2).min(ih - 1);
+                let mut bx = x0;
+                while bx < x1 {
+                    let bx_end = (bx + step).min(x1);
+                    let sx = ((bx + bx_end) / 2).min(iw - 1);
+                    let px = img.get_pixel(sx, sy);
+                    let tile = Rect::from_min_max(
+                        to_screen([bx as f32, by as f32]),
+                        to_screen([bx_end as f32, by_end as f32]),
+                    );
+                    painter.rect_filled(tile, 0.0, Color32::from_rgb(px[0], px[1], px[2]));
+                    bx = bx_end;
+                }
+                by = by_end;
+            }
         }
     }
 }

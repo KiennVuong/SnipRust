@@ -140,3 +140,29 @@ pub fn spawn_global_listener(
         }
     });
 }
+
+/// Hide window, wait `delay_secs` seconds (e.g. 3s/5s to open a hover menu),
+/// capture the virtual screen, send it on `tx`, and bring the window back into overlay mode.
+pub fn spawn_delayed_capture(
+    hwnd: Option<isize>,
+    delay_secs: u64,
+    tx: Sender<Result<ScreenCapture, String>>,
+    ctx: egui::Context,
+) {
+    std::thread::spawn(move || unsafe {
+        if let Some(h) = hwnd {
+            ShowWindow(h as HWND, SW_HIDE);
+        }
+        std::thread::sleep(Duration::from_secs(delay_secs).max(Duration::from_millis(200)));
+        let shot = capture::capture_virtual_screen();
+        let _ = tx.send(shot);
+        if let Some(h) = hwnd {
+            ShowWindow(h as HWND, SW_RESTORE);
+            ShowWindow(h as HWND, SW_SHOW);
+            BringWindowToTop(h as HWND);
+            SetForegroundWindow(h as HWND);
+            InvalidateRect(h as HWND, std::ptr::null(), 0);
+        }
+        ctx.request_repaint();
+    });
+}

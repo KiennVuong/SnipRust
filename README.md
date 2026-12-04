@@ -4,14 +4,15 @@ Windows Snipping Tool gọn nhẹ viết bằng Rust — giao diện sáng giố
 
 ## Tính năng chính
 
-- **Phím tắt toàn cục `PrtScr`**: Chụp vùng màn hình bất cứ lúc nào (chặn trước Snipping Tool mặc định của Windows), hỗ trợ chế độ chạy nền `--background`.
-- **Luồng nhanh, không rác ổ đĩa**: `Ctrl+C` copy ảnh đã chú thích vào Clipboard và ẩn về nền; `Esc` bỏ ảnh và ẩn về nền; `Ctrl+S` lưu PNG khi cần.
+- **Phím tắt toàn cục `PrtScr` + Hẹn giờ chụp (`0s / 3s / 5s`)**: Chụp vùng màn hình bất cứ lúc nào (chặn trước Snipping Tool mặc định của Windows), hỗ trợ chế độ chạy nền `--background`.
+- **Luồng nhanh giống Windows Snipping Tool**: Tự động copy ảnh gốc vào Clipboard ngay sau khi chụp; chỉnh sửa xong bấm `Ctrl+C` để copy thêm bản chỉnh sửa và ẩn về nền; `Esc` bỏ ảnh và ẩn về nền; `Ctrl+S` lưu PNG khi cần.
 - **Đầy đủ công cụ chú thích**:
-  - `R` Hình chữ nhật, `O` Tròn/Oval, `L` Đường thẳng, `A` Mũi tên (có Fill / Outline / độ dày nét)
-  - `P` Bút vẽ, `H` Bút dạ quang
+  - `R` Hình chữ nhật, `O` Tròn/Oval, `L` Đường thẳng, `A` Mũi tên (kéo 8 chấm góc/cạnh hoặc 2 đầu mũi tên để chỉnh kích thước & đổi màu/nét trực tiếp sau khi vẽ)
+  - `P` Bút vẽ, `H` Bút dạ quang, `E` Cục tẩy xóa nét/hình, `B` Làm mờ mosaic che thông tin nhạy cảm (`6–28px`)
+  - `C` Cắt ảnh (Crop) sau khi chụp với 8 tay cầm
   - `T` Ghi chữ tiếng Việt (có nền mờ dễ đọc, double-click để sửa)
   - `N` Đánh số thứ tự `1, 2, 3...` tự tăng (tự lùi số khi Undo)
-  - `Q` Quét chữ (Windows OCR offline), chọn/copy chữ, khoanh vùng quét & dịch đè lên ảnh kiểu Google Lens
+  - `Q` Quét chữ tiếng Anh (Windows OCR offline), chọn/copy chữ, khoanh vùng quét & dịch đè lên ảnh kiểu Google Lens
   - `V` Chọn / kéo di chuyển / `Del` xóa, `Ctrl+Z` / `Ctrl+Y` hoàn tác, `Ctrl + Cuộn chuột` zoom
 
 ## Build & Chạy (Windows)

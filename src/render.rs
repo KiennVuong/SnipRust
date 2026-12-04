@@ -97,6 +97,9 @@ pub fn render_annotated(base: &RgbaImage, annotations: &[Annotation], fonts: &Fo
             Annotation::Number { pos, value, color, radius } => {
                 draw_number_badge(&mut pixmap, fonts.bold.as_ref(), *pos, *value, *color, *radius);
             }
+            Annotation::Blur { min, max, block_size } => {
+                draw_blur(&mut pixmap, *min, *max, *block_size);
+            }
         }
     }
 
@@ -116,6 +119,66 @@ pub fn render_annotated(base: &RgbaImage, annotations: &[Annotation], fonts: &Fo
     }
 
     RgbaImage::from_raw(w, h, out).unwrap_or_else(|| base.clone())
+}
+
+fn draw_blur(pixmap: &mut Pixmap, min: [f32; 2], max: [f32; 2], block_size: u32) {
+    let pw = pixmap.width();
+    let ph = pixmap.height();
+    let x0 = (min[0].min(max[0]).floor().max(0.0) as u32).min(pw);
+    let y0 = (min[1].min(max[1]).floor().max(0.0) as u32).min(ph);
+    let x1 = (min[0].max(max[0]).ceil().max(0.0) as u32).min(pw);
+    let y1 = (min[1].max(max[1]).ceil().max(0.0) as u32).min(ph);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    let step = block_size.clamp(4, 40);
+    let data = pixmap.data_mut();
+    let stride = pw as usize;
+
+    let mut by = y0;
+    while by < y1 {
+        let by_end = (by + step).min(y1);
+        let mut bx = x0;
+        while bx < x1 {
+            let bx_end = (bx + step).min(x1);
+            let mut sum_r: u64 = 0;
+            let mut sum_g: u64 = 0;
+            let mut sum_b: u64 = 0;
+            let mut sum_a: u64 = 0;
+            let mut count: u64 = 0;
+
+            for y in by..by_end {
+                let row = y as usize * stride;
+                for x in bx..bx_end {
+                    let idx = (row + x as usize) * 4;
+                    sum_r += data[idx] as u64;
+                    sum_g += data[idx + 1] as u64;
+                    sum_b += data[idx + 2] as u64;
+                    sum_a += data[idx + 3] as u64;
+                    count += 1;
+                }
+            }
+
+            if count > 0 {
+                let avg = [
+                    (sum_r / count) as u8,
+                    (sum_g / count) as u8,
+                    (sum_b / count) as u8,
+                    (sum_a / count) as u8,
+                ];
+                for y in by..by_end {
+                    let row = y as usize * stride;
+                    for x in bx..bx_end {
+                        let idx = (row + x as usize) * 4;
+                        data[idx..idx + 4].copy_from_slice(&avg);
+                    }
+                }
+            }
+            bx = bx_end;
+        }
+        by = by_end;
+    }
 }
 
 fn draw_rect(pixmap: &mut Pixmap, min: [f32; 2], max: [f32; 2], color: [u8; 4], stroke_w: f32, filled: bool) {
@@ -566,5 +629,31 @@ mod tests {
 
         let badge_edge = out.get_pixel(60, 151);
         assert_ne!(badge_edge, &Rgba([240, 240, 240, 255]));
+    }
+
+    #[test]
+    fn blur_averages_pixels_inside_region_only() {
+        let mut base = RgbaImage::from_pixel(64, 64, Rgba([20, 20, 20, 255]));
+        // Checkerboard high-contrast pattern inside blur region
+        for y in 8..32 {
+            for x in 8..32 {
+                let v = if (x + y) % 2 == 0 { 240 } else { 20 };
+                base.put_pixel(x, y, Rgba([v, v, v, 255]));
+            }
+        }
+        let fonts = FontBundle {
+            regular_bytes: None,
+            regular: None,
+            bold: None,
+        };
+        let anns = vec![Annotation::Blur {
+            min: [8.0, 8.0],
+            max: [32.0, 32.0],
+            block_size: 8,
+        }];
+        let out = render_annotated(&base, &anns, &fonts);
+        let p_in = out.get_pixel(12, 12);
+        assert!(p_in[0] > 100 && p_in[0] < 160, "expected averaged gray, got {:?}", p_in);
+        assert_eq!(out.get_pixel(2, 2), &Rgba([20, 20, 20, 255]));
     }
 }
